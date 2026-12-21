@@ -7,14 +7,23 @@
 #ifdef MAA_WITH_WIN32_CHILD_SESSION
 
 #include <future>
+#include <mutex>
 #include <thread>
 
+#include "Win32ChildSession/LastSession.h"
 #include "Win32ChildSession/ProviderLaunch.h"
 
 namespace cs = maa::toolkit::child_session;
 
+namespace
+{
+std::mutex last_session_mutex;
+cs::LastSession last_session;
+} // namespace
+
 struct MaaToolkitWin32ChildSession
 {
+    cs::LastSession identity;
     cs::Handle stop { CreateEventW(nullptr, TRUE, FALSE, nullptr) };
     std::thread apartment;
 
@@ -25,6 +34,8 @@ struct MaaToolkitWin32ChildSession
         }
         SetEvent(stop.get());
         apartment.join();
+        std::lock_guard lock(last_session_mutex);
+        last_session.release(this);
     }
 
     void run(std::promise<std::string> ready)
@@ -48,6 +59,9 @@ struct MaaToolkitWin32ChildSession
             LogError << "Failed to start child-session Provider" << ex.what();
         }
         const bool started = !descriptor.empty();
+        if (started) {
+            identity = { this, desktop.session_id(), desktop.logon_time() };
+        }
         ready.set_value(std::move(descriptor));
         if (!started) {
             return;
@@ -77,6 +91,8 @@ MaaToolkitWin32ChildSession* MaaToolkitWin32ChildSessionStartProvider(MaaStringB
         session->apartment = std::thread(&MaaToolkitWin32ChildSession::run, session.get(), std::move(ready));
         const auto descriptor = result.get();
         if (!descriptor.empty() && MaaStringBufferSetEx(connection, descriptor.data(), descriptor.size())) {
+            std::lock_guard lock(last_session_mutex);
+            last_session = session->identity;
             return session.release();
         }
     }
@@ -99,15 +115,21 @@ void MaaToolkitWin32ChildSessionDestroy(MaaToolkitWin32ChildSession* session)
 #endif
 }
 
-MaaBool MaaToolkitWin32ChildSessionLogoff(void)
-{
 #ifdef MAA_WITH_WIN32_CHILD_SESSION
+namespace
+{
+bool logoff(const cs::LastSession* expected)
+{
     const auto child = cs::child_id();
     if (!child) {
         return false;
     }
     if (*child == cs::no_session) {
-        return true;
+        WTSINFOW remaining { };
+        return !expected || cs::session_info(expected->id, remaining, true) == S_FALSE;
+    }
+    if (expected && *child != expected->id) {
+        return false;
     }
     DWORD parent = 0;
     if (!*child || !ProcessIdToSessionId(GetCurrentProcessId(), &parent) || *child == parent) {
@@ -116,8 +138,12 @@ MaaBool MaaToolkitWin32ChildSessionLogoff(void)
 
     // WTS can retain a stale child ID or deny queries briefly during logoff.
     WTSINFOW info { };
-    if (cs::session_info(*child, info, true) == S_FALSE) {
+    const auto queried = cs::session_info(*child, info, true);
+    if (queried == S_FALSE) {
         return true;
+    }
+    if (expected && (!expected->matches(queried, info) || cs::child_id() != child)) {
+        return false;
     }
     const auto logon = info.LogonTime.QuadPart;
     if (!WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, *child, FALSE)) {
@@ -141,6 +167,45 @@ MaaBool MaaToolkitWin32ChildSessionLogoff(void)
     }
     LogWarn << "Could not confirm child desktop logoff" << VAR(*child);
     return false;
+}
+} // namespace
+#endif
+
+MaaBool MaaToolkitWin32ChildSessionLogoff(void)
+{
+#ifdef MAA_WITH_WIN32_CHILD_SESSION
+    return logoff(nullptr);
+#else
+    return false;
+#endif
+}
+
+MaaBool MaaToolkitWin32ChildSessionLogoffLast(void)
+{
+#ifdef MAA_WITH_WIN32_CHILD_SESSION
+    auto reservation = cs::reserve_session();
+    if (!reservation) {
+        return false;
+    }
+
+    // Do not block Destroy on the WTS logoff confirmation.
+    cs::LastSession expected;
+    {
+        std::lock_guard lock(last_session_mutex);
+        if (!last_session.ready()) {
+            return false;
+        }
+        expected = last_session;
+    }
+    if (!logoff(&expected)) {
+        return false;
+    }
+
+    std::lock_guard lock(last_session_mutex);
+    if (last_session == expected) {
+        last_session = { };
+    }
+    return true;
 #else
     return false;
 #endif

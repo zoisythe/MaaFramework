@@ -22,6 +22,14 @@ extern "C"
      * Returns true if the child desktop is gone or none exists.
      */
     MAA_TOOLKIT_API MaaBool MaaToolkitWin32ChildSessionLogoff(void);
+
+    /** Logs off only the last child desktop successfully returned by this Toolkit module.
+     * Call on a worker thread after Destroy. ALL apps close and unsaved work may be lost.
+     * Requires the same session ID and logon time and a disconnected desktop.
+     * Returns true once the recorded desktop is gone and clears the record.
+     * Missing records, unverifiable sessions and unsupported builds return false.
+     */
+    MAA_TOOLKIT_API MaaBool MaaToolkitWin32ChildSessionLogoffLast(void);
 #ifdef __cplusplus
 }
 #endif

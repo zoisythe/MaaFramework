@@ -16,6 +16,8 @@ public:
 
     DWORD session_id() const { return session_id_; }
 
+    LONGLONG logon_time() const { return logon_time_; }
+
     const std::wstring& user_sid() const { return user_sid_; }
 
 private:

@@ -99,6 +99,21 @@ struct CloseHandleDeleter
 
 using Handle = std::unique_ptr<void, CloseHandleDeleter>;
 
+inline Handle reserve_session()
+{
+    // Named-object lifetime, rather than mutex ownership, also covers two calls from the same thread.
+    Handle reservation(CreateMutexW(nullptr, FALSE, L"Global\\MaaFramework.Win32ChildSession"));
+    const auto reservation_error = GetLastError();
+    if (!check_win32(reservation != nullptr, "Reserve child session")) {
+        return { };
+    }
+    if (reservation_error == ERROR_ALREADY_EXISTS) {
+        LogError << "Another Toolkit client owns the child session";
+        return { };
+    }
+    return reservation;
+}
+
 struct FreeLocal
 {
     void operator()(void* ptr) const { LocalFree(ptr); }

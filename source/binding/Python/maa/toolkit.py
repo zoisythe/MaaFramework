@@ -372,6 +372,14 @@ class Toolkit:
         return bool(logoff())
 
     @staticmethod
+    def logoff_last_win32_child_session() -> bool:
+        """After close(), log off only this Toolkit's last disconnected child desktop. Unsaved work may be lost."""
+        logoff = Library.toolkit().MaaToolkitWin32ChildSessionLogoffLast
+        logoff.restype = MaaBool
+        logoff.argtypes = []
+        return bool(logoff())
+
+    @staticmethod
     def find_browser_pages(connection: BrowserConnection = BrowserConnection()) -> list[BrowserPage]:
         """List tabs in an existing browser. Chrome may ask for approval."""
         api = Library.toolkit()

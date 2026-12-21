@@ -99,6 +99,7 @@ export using ::MaaToolkitDesktopWindowGetWindowName;
 
 export using ::MaaToolkitWin32ChildSessionStartProvider;
 export using ::MaaToolkitWin32ChildSessionLogoff;
+export using ::MaaToolkitWin32ChildSessionLogoffLast;
 export using ::MaaToolkitWin32ChildSessionDestroy;
 
 // Gamescope/MaaToolkitGamescope.h

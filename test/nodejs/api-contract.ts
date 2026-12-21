@@ -104,6 +104,11 @@ export async function runApiContractTests() {
     controller.screenshot_use_raw_size = true
 
     try {
+        await check('child session logoff APIs', () => {
+            assert.equal(typeof maa.Win32Controller.logoff_child_session, 'function')
+            assert.equal(typeof maa.Win32Controller.logoff_last_child_session, 'function')
+        })
+
         await check('native controller library creation errors', () => {
             assert.throws(() => new maa.CustomController(join(directory, 'missing-library')), /CustomController/)
             assert.throws(() => new maa.CustomController('plugin\0suffix'), /NUL/)

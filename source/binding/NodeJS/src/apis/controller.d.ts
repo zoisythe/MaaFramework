@@ -290,6 +290,8 @@ declare global {
             static start_child_session_provider(): Promise<Win32ChildSession | null>
             /** Log off the current child desktop after destroy(). All apps close and unsaved work may be lost. */
             static logoff_child_session(): Promise<boolean>
+            /** After destroy(), log off only this Toolkit's last disconnected child desktop. Unsaved work may be lost. */
+            static logoff_last_child_session(): Promise<boolean>
         }
 
         class PlayCoverController extends Controller {

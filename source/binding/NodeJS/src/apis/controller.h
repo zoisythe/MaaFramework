@@ -119,6 +119,7 @@ struct Win32ControllerImpl : public ControllerImpl
 
     static maajs::PromiseType start_child_session_provider(maajs::EnvType env);
     static maajs::PromiseType logoff_child_session(maajs::EnvType env);
+    static maajs::PromiseType logoff_last_child_session(maajs::EnvType env);
 
     constexpr static char name[] = "Win32Controller";
 

@@ -1149,11 +1149,21 @@ def test_ipc_bindings():
         session.close()
         api.MaaToolkitWin32ChildSessionDestroy.assert_called_once_with(123)
         logoff = api.MaaToolkitWin32ChildSessionLogoff
+        guarded = api.MaaToolkitWin32ChildSessionLogoffLast
         logoff.assert_not_called()
+        guarded.assert_not_called()
         for success in (False, True):
             logoff.return_value = success
             assert Toolkit.logoff_win32_child_session() is success
             logoff.assert_called_with()
+        guarded.assert_not_called()
+        logoff.reset_mock()
+        for success in (False, True):
+            guarded.return_value = success
+            assert Toolkit.logoff_last_win32_child_session() is success
+            guarded.assert_called_once_with()
+            guarded.reset_mock()
+        logoff.assert_not_called()
         api.MaaToolkitWin32ChildSessionDestroy.assert_called_once_with(123)
 
 

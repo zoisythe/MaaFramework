@@ -368,14 +368,8 @@ bool ChildDesktop::verify_session() const
 
 bool ChildDesktop::connect(const std::filesystem::path& provider, HANDLE stop)
 {
-    // Named-object lifetime, rather than mutex ownership, also covers two calls from the same thread.
-    reservation_.reset(CreateMutexW(nullptr, FALSE, L"Global\\MaaFramework.Win32ChildSession"));
-    const auto reservation_error = GetLastError();
-    if (!check_win32(reservation_ != nullptr, "Reserve child session")) {
-        return false;
-    }
-    if (reservation_error == ERROR_ALREADY_EXISTS) {
-        LogError << "Another Toolkit client owns the child session";
+    reservation_ = reserve_session();
+    if (!reservation_) {
         return false;
     }
 

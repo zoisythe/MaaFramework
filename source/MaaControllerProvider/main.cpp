@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -167,13 +168,10 @@ int run(int argc, char** argv)
         std::fputs("Could not initialize the controller provider.\n", stderr);
         return EXIT_FAILURE;
     }
-    std::function<bool()> stopped;
-    if (pipe != INVALID_HANDLE_VALUE) {
-        stopped = [pipe] {
-            DWORD available = 0;
-            return !PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || available != 0;
-        };
-    }
+    maa_provider::Launcher launcher(pipe);
+    const auto stopped = [&launcher] {
+        return launcher.stopped();
+    };
     auto transport = std::make_unique<maa_provider::ProviderListener>(stopped);
     const auto endpoint = transport->listen();
     if (endpoint.empty()) {
@@ -194,10 +192,15 @@ int run(int argc, char** argv)
         }
     }
     const auto uuid = "win32:" + MaaNS::from_u16({ computer, size }) + ":" + std::to_string(session_id);
-    if (!publish(pipe, json::value { { "endpoint", endpoint }, { "token", token } }.dumps())) {
-        return stopped && stopped() ? EXIT_SUCCESS : EXIT_FAILURE;
+    const auto image_id = make_token();
+    json::value descriptor { { "endpoint", endpoint }, { "token", token } };
+    if (use_ready_pipe && !image_id.empty()) {
+        descriptor["win32_shm"] = image_id;
     }
-    return maa_provider::serve(std::move(transport), *unit, token, uuid, stopped) ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (!publish(pipe, descriptor.dumps())) {
+        return stopped() ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    return maa_provider::serve(std::move(transport), *unit, token, uuid, launcher, image_id) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 } // namespace
 

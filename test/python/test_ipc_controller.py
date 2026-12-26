@@ -1,7 +1,10 @@
 import json
+import mmap
 import multiprocessing
 import os
+import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,10 +42,10 @@ class IpcControllerTest(unittest.TestCase):
     def reply(self, request_id, ok, result):
         self.peer.send_json({"_ControlResponse": 1, "_resp_id": request_id, "ok": ok, "result": result})
 
-    def connect(self, ok=True):
+    def connect(self, ok=True, **capabilities):
         job = self.controller.post_connection()
         request_id = self.request("connect", {"version": 1, "token": "test-token"})
-        self.reply(request_id, ok, {"uuid": "test-device", "features": "0"} if ok else {})
+        self.reply(request_id, ok, {"uuid": "test-device", "features": "0", **capabilities} if ok else {})
         self.assertEqual(job.wait().succeeded, ok)
 
     def test_screenshot_and_input(self):
@@ -65,6 +68,68 @@ class IpcControllerTest(unittest.TestCase):
         job = self.controller.post_start_app("test-app")
         self.reply(self.request("start_app", {"intent": "test-app"}), False, {})
         self.assertTrue(job.wait().failed)
+
+    def shared_mapping(self):
+        name = secrets.token_hex(32)
+        mapping = mmap.mmap(-1, 32 << 20, tagname="Local\\MaaControllerImage-" + name)
+        self.addCleanup(mapping.close)
+        self.connect(win32_shm=name)
+        self.assertTrue(self.controller.set_screenshot_use_raw_size(True))
+        return mapping
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file mappings")
+    def test_shared_frames_survive_slot_reuse_and_resize(self):
+        mapping = self.shared_mapping()
+        frames = []
+        for rows, cols in [(2, 3), (3, 5)]:
+            job = self.controller.post_screencap()
+            request_id = self.request("screencap", {"win32_shm": True})
+            pixels = numpy.full((rows, cols, 3), request_id, dtype=numpy.uint8)
+            mapping[:8 + pixels.nbytes] = struct.pack("<q", request_id) + pixels.tobytes()
+            self.reply(request_id, True, {"win32_shm": True, "rows": rows, "cols": cols})
+            frames.append((job.get(wait=True), pixels))
+        self.assertEqual(self.controller.info["image_transport"], "win32_shm")
+        mapping[:64] = bytes(64)
+        for actual, expected in frames:
+            numpy.testing.assert_array_equal(actual, expected)
+        numpy.testing.assert_array_equal(self.controller.cached_image, frames[-1][1])
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file mappings")
+    def test_shared_stale_frame_disables_mapping(self):
+        self.shared_mapping()
+        job = self.controller.post_screencap()
+        request_id = self.request("screencap", {"win32_shm": True})
+        self.reply(request_id, True, {"win32_shm": True, "rows": 2, "cols": 3})
+        self.assertTrue(job.wait().failed)
+        self.check_wire_frame({})
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file mappings")
+    def test_shared_invalid_dimensions(self):
+        mapping = self.shared_mapping()
+        job = self.controller.post_screencap()
+        request_id = self.request("screencap", {"win32_shm": True})
+        mapping[:8] = struct.pack("<q", request_id)
+        self.reply(request_id, True, {"win32_shm": True, "rows": 2147483647, "cols": 2147483647})
+        self.assertTrue(job.wait().failed)
+
+    def check_wire_frame(self, args):
+        job = self.controller.post_screencap()
+        request_id = self.request("screencap", args)
+        self.peer.send_json({"_ImageHeader": 1, "uuid": "wire", "rows": 2, "cols": 3, "type": 16, "size": 18})
+        self.peer.send(bytes(range(18)))
+        self.reply(request_id, True, {"image": "wire"})
+        numpy.testing.assert_array_equal(job.get(wait=True), numpy.arange(18, dtype=numpy.uint8).reshape(2, 3, 3))
+        self.assertEqual(self.controller.info["image_transport"], "zmq")
+
+    def test_missing_mapping_uses_wire(self):
+        self.connect(win32_shm=secrets.token_hex(32))
+        self.assertTrue(self.controller.set_screenshot_use_raw_size(True))
+        self.check_wire_frame({})
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file mappings")
+    def test_shared_provider_can_fall_back_per_frame(self):
+        self.shared_mapping()
+        self.check_wire_frame({"win32_shm": True})
 
     def test_failed_handshake(self):
         self.connect(ok=False)
@@ -118,7 +183,27 @@ def managed_process(args, **kwargs):
                 process.kill()
 
 
-def close_launcher_before_connect(provider):
+def pass_image_mapping(connection, process, name):
+    import ctypes
+    from ctypes import wintypes
+    from multiprocessing.reduction import duplicate
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenFileMappingW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    tag = "Local\\MaaControllerImage-" + name
+    with mmap.mmap(-1, 32 << 20, tagname=tag):
+        handle = kernel.OpenFileMappingW(2, False, tag)  # FILE_MAP_WRITE
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            remote = duplicate(handle, process._handle)
+            connection.send_bytes(struct.pack("<Q", remote))
+        finally:
+            kernel.CloseHandle(handle)
+
+
+def exercise_launcher(provider, share, connect):
     import ctypes
     from multiprocessing.connection import Listener
 
@@ -138,6 +223,19 @@ def close_launcher_before_connect(provider):
             descriptor = json.loads(connection.recv_bytes(4096))
             if not descriptor.get("token") or not descriptor.get("endpoint"):
                 raise ValueError("Provider published an incomplete descriptor")
+            if share:
+                pass_image_mapping(connection, process, descriptor["win32_shm"])
+            if connect:
+                controller = IpcController(json.dumps(descriptor))
+                try:
+                    if not controller.post_connection().wait().succeeded or not controller.post_screencap().wait().succeeded:
+                        raise RuntimeError("Could not capture the test desktop")
+                    width, height = controller.resolution
+                    expected = "win32_shm" if share and width * height * 3 + 8 <= (32 << 20) else "zmq"
+                    if controller.info.get("image_transport") != expected:
+                        raise AssertionError(f"Expected {expected} frame")
+                finally:
+                    del controller
         return process.wait(timeout=5)
 
 
@@ -160,12 +258,20 @@ class BundledProviderTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             Toolkit.start_win32_child_session_provider()
 
-    def test_launcher_can_close_without_a_controller(self):
+    def check_launcher(self, connect):
         provider = Library.framework_libpath.with_name("MaaControllerProvider.exe")
         # Bound the entire exchange, including accept() if the Provider fails before publishing.
         with multiprocessing.get_context("spawn").Pool(1) as launcher:
-            result = launcher.apply_async(close_launcher_before_connect, (provider,))
-            self.assertEqual(result.get(timeout=15), 0)
+            for share in (False, True):
+                with self.subTest(share=share, connect=connect):
+                    result = launcher.apply_async(exercise_launcher, (provider, share, connect))
+                    self.assertEqual(result.get(timeout=20), 0)
+
+    def test_launcher_can_close_without_a_controller(self):
+        self.check_launcher(connect=False)
+
+    def test_launcher_mapping_and_legacy_fallback(self):
+        self.check_launcher(connect=True)
 
     @contextmanager
     def standalone_provider(self):
@@ -177,6 +283,34 @@ class BundledProviderTest(unittest.TestCase):
             self.assertEqual(process.wait(timeout=10), 0)
             diagnostics.seek(0)
             self.assertNotIn(b"recv canceled", diagnostics.read())
+
+    def test_provider_negotiates_shared_pixels_and_legacy_frames(self):
+        with self.standalone_provider() as connection:
+            descriptor = json.loads(connection)
+            with zmq.Context.instance().socket(zmq.PAIR) as peer:
+                peer.rcvtimeo = peer.sndtimeo = 5000
+                peer.connect(descriptor["endpoint"])
+
+                def send(i, op, args):
+                    peer.send_json({"_ControlRequest": 1, "_req_id": i, "op": op, "args": args})
+
+                send(1, "connect", {"version": 1, "token": descriptor["token"]})
+                name = peer.recv_json()["result"]["win32_shm"]
+                with mmap.mmap(-1, 32 << 20, tagname="Local\\MaaControllerImage-" + name, access=mmap.ACCESS_READ) as mapping:
+                    send(2, "screencap", {"win32_shm": True})
+                    response = peer.recv_json()
+                    if "_ImageHeader" in response:
+                        self.assertGreater(response["size"] + 8, 32 << 20)
+                        self.assertEqual(len(peer.recv()), response["size"])
+                        self.assertEqual(peer.recv_json()["result"]["image"], response["uuid"])
+                        return
+                    self.assertEqual(response["_resp_id"], 2)
+                    self.assertTrue(response["result"]["win32_shm"])
+                    self.assertEqual(struct.unpack("<q", mapping[:8]), (2,))
+                    send(3, "screencap", {})
+                    header = peer.recv_json()
+                    self.assertEqual(len(peer.recv()), header["size"])
+                    self.assertEqual(peer.recv_json()["result"]["image"], header["uuid"])
 
     def test_rejected_handshake_preserves_connection_string(self):
         with self.standalone_provider() as connection:

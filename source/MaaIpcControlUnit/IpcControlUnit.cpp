@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "MaaAgent/ControlTransport.h"
+#include "Utils/Win32SharedImage.hpp"
 
 namespace
 {
@@ -29,7 +30,7 @@ public:
             return true;
         }
 
-        transport_.reset();
+        reset_transport();
         uuid_.clear();
         features_ = MaaControllerFeature_None;
 
@@ -56,6 +57,11 @@ public:
             return false;
         }
 
+#ifdef _WIN32
+        if (const auto id = response->payload.find<std::string>("win32_shm")) {
+            shared_image_ = maa::win32::SharedImage::open(*id);
+        }
+#endif
         uuid_ = std::move(*uuid);
         features_ = mask;
         transport_ = std::move(transport);
@@ -81,7 +87,15 @@ public:
         return features_;
     }
 
-    json::object get_info() const override { return { { "type", "ipc" }, { "connected", connected() } }; }
+    json::object get_info() const override
+    {
+        std::unique_lock lock(mutex_);
+        json::object info { { "type", "ipc" }, { "connected", transport_ && transport_->connected() } };
+        if (last_image_transport_) {
+            info["image_transport"] = last_image_transport_;
+        }
+        return info;
+    }
 
     bool screencap(cv::Mat& image) override
     {
@@ -90,15 +104,34 @@ public:
             return false;
         }
 
-        auto response = transport_->request("screencap");
+        json::object args;
+#ifdef _WIN32
+        if (shared_image_) {
+            args["win32_shm"] = true;
+        }
+#endif
+        auto response = transport_->request("screencap", std::move(args));
         if (!response) {
-            transport_.reset();
+            reset_transport();
             return false;
         }
         if (!response->ok) {
             return false;
         }
 
+#ifdef _WIN32
+        if (response->payload.exists("win32_shm")) {
+            const auto rows = response->payload.find<int>("rows");
+            const auto cols = response->payload.find<int>("cols");
+            if (response->payload.find<bool>("win32_shm") != true || response->payload.exists("image") || !rows || !cols
+                || !shared_image_.read(image, *rows, *cols, response->_resp_id)) {
+                shared_image_ = { };
+                return false;
+            }
+            last_image_transport_ = "win32_shm";
+            return true;
+        }
+#endif
         auto uuid = response->payload.find<std::string>("image");
         if (!uuid || uuid->empty()) {
             return false;
@@ -108,6 +141,7 @@ public:
         if (frame.empty() || frame.type() != CV_8UC3) {
             return false;
         }
+        last_image_transport_ = "zmq";
         image = std::move(frame);
         return true;
     }
@@ -150,6 +184,15 @@ public:
     bool inactive() override { return invoke("inactive", json::object { }); }
 
 private:
+    void reset_transport()
+    {
+#ifdef _WIN32
+        shared_image_ = { };
+#endif
+        last_image_transport_ = nullptr;
+        transport_.reset();
+    }
+
     bool invoke(const char* op, json::value args)
     {
         std::unique_lock lock(mutex_);
@@ -160,12 +203,16 @@ private:
         auto response = transport_->request(op, std::move(args));
         if (!response) {
             // The Provider may already have performed the input. Only an explicit connect may reopen the channel.
-            transport_.reset();
+            reset_transport();
             return false;
         }
         return response->ok;
     }
 
+#ifdef _WIN32
+    maa::win32::SharedImage shared_image_;
+#endif
+    const char* last_image_transport_ = nullptr;
     const uint16_t port_;
     const std::string token_;
     mutable std::mutex mutex_;

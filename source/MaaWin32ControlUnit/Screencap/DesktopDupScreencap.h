@@ -41,6 +41,7 @@ protected:
     bool output_just_initialized_ = false;
 
 private:
+    std::optional<cv::Mat> read_texture();
     bool init_d3d_device();
     bool init_dxgi_factory();
     bool find_output_by_monitor(HMONITOR monitor);

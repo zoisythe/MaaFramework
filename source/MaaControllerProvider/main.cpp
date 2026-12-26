@@ -88,9 +88,34 @@ bool detach_console()
     return true;
 }
 
+auto create_desktop(MaaWin32ScreencapMethod method)
+{
+    return std::unique_ptr<MAA_CTRL_UNIT_NS::Win32ControlUnitAPI, decltype(&MaaWin32ControlUnitDestroy)>(
+        MaaWin32ControlUnitCreate(nullptr, method, MaaWin32InputMethod_Seize, MaaWin32InputMethod_Seize),
+        MaaWin32ControlUnitDestroy);
+}
+
+bool try_desktop_duplication(MAA_CTRL_UNIT_NS::Win32ControlUnitAPI& unit, const std::function<bool()>& stopped)
+{
+    if (unit.connect() && maa_provider::can_capture_desktop(unit)) {
+        return true;
+    }
+
+    // RDP can report an active session before the display driver exposes its output.
+    std::fputs("Desktop Duplication not ready, retrying in 2 seconds.\n", stderr);
+    const auto deadline = GetTickCount64() + 2000;
+    while (GetTickCount64() < deadline) {
+        if (stopped()) {
+            return false;
+        }
+        Sleep(50);
+    }
+    return !stopped() && unit.connect() && maa_provider::can_capture_desktop(unit);
+}
+
 std::optional<int> wait_for_desktop(MAA_CTRL_UNIT_NS::Win32ControlUnitAPI& unit, const std::function<bool()>& stopped)
 {
-    // A reconnected RDP session can be active before ScreenDC can read its first frame.
+    // A reconnected RDP session can be active before capture can read its first frame.
     const auto deadline = GetTickCount64() + 30000;
     while (!unit.connect() || !maa_provider::can_capture_desktop(unit)) {
         if (stopped()) {
@@ -134,13 +159,11 @@ int run(int argc, char** argv)
         return EXIT_FAILURE;
     }
 
-    std::unique_ptr<MAA_CTRL_UNIT_NS::Win32ControlUnitAPI, decltype(&MaaWin32ControlUnitDestroy)> unit(
-        MaaWin32ControlUnitCreate(nullptr, MaaWin32ScreencapMethod_ScreenDC, MaaWin32InputMethod_Seize, MaaWin32InputMethod_Seize),
-        MaaWin32ControlUnitDestroy);
+    auto unit = create_desktop(use_ready_pipe ? MaaWin32ScreencapMethod_DXGI_DesktopDup : MaaWin32ScreencapMethod_ScreenDC);
     const auto token = make_token();
     wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1] { };
     DWORD size = ARRAYSIZE(computer);
-    if (!unit || token.empty() || !GetComputerNameW(computer, &size)) {
+    if ((!unit && !use_ready_pipe) || token.empty() || !GetComputerNameW(computer, &size)) {
         std::fputs("Could not initialize the controller provider.\n", stderr);
         return EXIT_FAILURE;
     }
@@ -156,8 +179,19 @@ int run(int argc, char** argv)
     if (endpoint.empty()) {
         return EXIT_FAILURE;
     }
-    if (const auto status = use_ready_pipe ? wait_for_desktop(*unit, stopped) : std::nullopt) {
-        return *status;
+    // Some RDP display drivers do not expose a duplicable DXGI output.
+    if (use_ready_pipe && (!unit || !try_desktop_duplication(*unit, stopped))) {
+        if (stopped()) {
+            return EXIT_SUCCESS;
+        }
+        std::fputs("Desktop Duplication unavailable, falling back to ScreenDC.\n", stderr);
+        unit = create_desktop(MaaWin32ScreencapMethod_ScreenDC);
+        if (!unit) {
+            return EXIT_FAILURE;
+        }
+        if (const auto status = wait_for_desktop(*unit, stopped)) {
+            return *status;
+        }
     }
     const auto uuid = "win32:" + MaaNS::from_u16({ computer, size }) + ":" + std::to_string(session_id);
     if (!publish(pipe, json::value { { "endpoint", endpoint }, { "token", token } }.dumps())) {

@@ -61,25 +61,94 @@ constexpr wchar_t registry_key[] = L"Software\\MaaFramework\\Win32ChildSession";
 constexpr long desktop_width = 1920;
 constexpr long desktop_height = 1080;
 
-thread_local HWND logon_host = nullptr;
+constexpr UINT position_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 
-void CALLBACK on_logon_window_shown(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD)
+struct LogonMonitor
 {
-    if (object != OBJID_WINDOW || child != CHILDID_SELF || !logon_host || GetWindow(window, GW_OWNER) != logon_host) {
-        return;
+    HWND host;
+    FILETIME started;
+    bool elevated;
+    HWND prompt = nullptr;
+};
+
+thread_local LogonMonitor* monitor = nullptr;
+
+HWND unowned_logon_prompt()
+{
+    // Elevated RDP clients can get a broker dialog without a GW_OWNER link.
+    constexpr auto dialog_class = L"Credential Dialog Xaml Host";
+    const auto prompt = FindWindowW(dialog_class, nullptr);
+    if (!prompt || !IsWindowVisible(prompt) || GetWindow(prompt, GW_OWNER) || FindWindowExW(nullptr, prompt, dialog_class, nullptr)) {
+        return nullptr;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(prompt, &pid);
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    FILETIME created, exited, kernel, user;
+    if (!process || !GetProcessTimes(process.get(), &created, &exited, &kernel, &user)
+        || CompareFileTime(&created, &monitor->started) < 0) {
+        return nullptr;
+    }
+    wchar_t path[MAX_PATH], system[MAX_PATH];
+    DWORD length = ARRAYSIZE(path);
+    const auto size = GetSystemDirectoryW(system, ARRAYSIZE(system));
+    if (!size || size >= ARRAYSIZE(system) || !QueryFullProcessImageNameW(process.get(), 0, path, &length)
+        || _wcsnicmp(system, path, size) != 0 || length <= size || _wcsicmp(path + size, L"\\CredentialUIBroker.exe") != 0) {
+        return nullptr;
+    }
+    return prompt;
+}
+
+BOOL CALLBACK raise_logon_prompt(HWND proxy, LPARAM)
+{
+    if (GetWindow(proxy, GW_OWNER) != monitor->host || !IsWindowVisible(proxy)) {
+        return TRUE;
     }
 
-    // The credential dialog inherits the z-order of this zero-sized proxy. Keep the RDP canvas hidden.
     wchar_t name[32];
     RECT rect;
-    if (!GetClassNameW(window, name, ARRAYSIZE(name)) || wcscmp(name, L"Static") != 0 || !GetWindowRect(window, &rect)
+    if (!GetClassNameW(proxy, name, ARRAYSIZE(name)) || wcscmp(name, L"Static") != 0 || !GetWindowRect(proxy, &rect)
         || rect.left != rect.right || rect.top != rect.bottom) {
-        return;
+        return TRUE;
     }
+
+    auto prompt = GetWindow(proxy, GW_ENABLEDPOPUP);
+    const bool owned = prompt && prompt != proxy && GetWindow(prompt, GW_OWNER) == proxy;
+    // A normal sign-in dialog can appear before Windows attaches it to the proxy.
+    if (!owned && !monitor->elevated) {
+        return TRUE;
+    }
+    if (!owned) {
+        prompt = unowned_logon_prompt();
+    }
+    if (!prompt || !IsWindowVisible(prompt)) {
+        return TRUE;
+    }
+
+    // Owned dialogs follow the temporary proxy. Leave the persistent RDP host untouched.
+    if (!(GetWindowLongPtrW(prompt, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        if (!SetWindowPos(owned ? proxy : prompt, HWND_TOPMOST, 0, 0, 0, 0, position_flags) && monitor->prompt != prompt) {
+            const auto error = GetLastError();
+            LogWarn << "Could not raise the RDP sign-in prompt" << VAR(error);
+        }
+    }
+    if (monitor->prompt == prompt) {
+        return FALSE;
+    }
+    monitor->prompt = prompt;
     LogInfo << "Check Windows Security for an RDP sign-in prompt";
-    if (!SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
-        const auto error = GetLastError();
-        LogWarn << "Could not raise the RDP sign-in prompt" << VAR(error);
+    // Only request activation once, after the proxy confirms this is our dialog.
+    if (owned && GetForegroundWindow() != prompt && !SetForegroundWindow(prompt)) {
+        LogInfo << "Windows declined foreground activation for the sign-in prompt";
+    }
+    return FALSE;
+}
+
+void CALLBACK check_logon_prompt(HWND host, UINT, UINT_PTR, DWORD)
+{
+    // KillTimer does not remove already queued WM_TIMER messages.
+    if (monitor && monitor->host == host) {
+        EnumThreadWindows(GetCurrentThreadId(), raise_logon_prompt, 0);
     }
 }
 
@@ -474,29 +543,22 @@ bool ChildDesktop::wait_for_logon(HANDLE stop, DWORD parent, DWORD previous, LON
     OnScopeLeave([&] { events->Unadvise(cookie); });
 
     // ActiveX can enter a modal loop during sign-in, suspending our connection-state polling.
-    logon_host = window_;
-    const auto hook = SetWinEventHook(
-        EVENT_OBJECT_SHOW,
-        EVENT_OBJECT_SHOW,
-        nullptr,
-        on_logon_window_shown,
-        GetCurrentProcessId(),
-        GetCurrentThreadId(),
-        WINEVENT_OUTOFCONTEXT);
-    if (!hook) {
+    LogonMonitor logon { window_, { }, process_elevated(GetCurrentProcess()).value_or(false) };
+    monitor = &logon;
+    const auto timer = SetTimer(window_, reinterpret_cast<UINT_PTR>(this), 200, check_logon_prompt);
+    if (!timer) {
         const auto error = GetLastError();
         LogWarn << "Could not monitor RDP sign-in prompts" << VAR(error);
     }
     OnScopeLeave([&] {
-        if (hook) {
-            UnhookWinEvent(hook);
+        monitor = nullptr;
+        if (timer) {
+            KillTimer(window_, timer);
         }
-        logon_host = nullptr;
     });
 
     LogInfo << "Connecting to RDP child desktop";
-    FILETIME started;
-    GetSystemTimeAsFileTime(&started);
+    GetSystemTimeAsFileTime(&logon.started);
     if (!invoke(client_.Get(), L"Connect", DISPATCH_METHOD)) {
         return false;
     }
@@ -536,7 +598,7 @@ bool ChildDesktop::wait_for_logon(HANDLE stop, DWORD parent, DWORD previous, LON
         if (state != 1 || (!previous_logon && !logon_events->logged_on)) {
             continue;
         }
-        const auto status = verify_logon(parent, previous, previous_logon, started);
+        const auto status = verify_logon(parent, previous, previous_logon, logon.started);
         if (status != S_FALSE) {
             return status == S_OK;
         }

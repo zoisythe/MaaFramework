@@ -484,7 +484,11 @@ bool ChildDesktop::connect(const std::filesystem::path& provider, HANDLE stop)
         return false;
     }
 
-    return create_client() && wait_for_logon(stop, parent, *previous, *previous_logon);
+    if (!client_ && !create_client()) {
+        destroy_client();
+        return false;
+    }
+    return wait_for_logon(stop, parent, *previous, *previous_logon);
 }
 
 bool ChildDesktop::create_client()
@@ -502,7 +506,7 @@ bool ChildDesktop::create_client()
         LogError << "Windows ActiveX hosting unavailable";
         return false;
     }
-    // Keep the apartment and its hidden host alive until the API handle is destroyed.
+    // Minimizing the hidden RDP surface can suspend in-session desktop capture.
     window_ = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         L"AtlAxWin",
@@ -689,15 +693,36 @@ void ChildDesktop::disconnect()
     }
 }
 
+void ChildDesktop::reset()
+{
+    if (reservation_ && client_) {
+        disconnect();
+        if (connection_state() != 0) {
+            LogWarn << "Discarding an RDP control that did not disconnect";
+            destroy_client();
+        }
+    }
+    session_id_ = 0;
+    logon_time_ = 0;
+    user_sid_.clear();
+    reservation_.reset();
+}
+
 ChildDesktop::~ChildDesktop()
 {
-    disconnect();
+    destroy_client();
+}
+
+void ChildDesktop::destroy_client()
+{
     client_.Reset();
     if (window_) {
         DestroyWindow(window_);
+        window_ = nullptr;
     }
     if (atl_) {
         FreeLibrary(atl_);
+        atl_ = nullptr;
     }
 }
 } // namespace maa::toolkit::child_session

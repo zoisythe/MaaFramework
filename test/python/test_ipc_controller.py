@@ -147,6 +147,9 @@ class BundledProviderTest(unittest.TestCase):
         import ctypes
         from ctypes import wintypes
 
+        executable = Library.toolkit_libpath.with_name("MaaControllerProvider.exe")
+        self.assertTrue(executable.is_file(), f"Missing child-session executable: {executable}")
+
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
         kernel.CreateMutexW.restype = wintypes.HANDLE
@@ -214,6 +217,8 @@ class BundledProviderTest(unittest.TestCase):
         @contextmanager
         def child_provider():
             with Toolkit.start_win32_child_session_provider() as session:
+                with self.assertRaises(RuntimeError):
+                    Toolkit.start_win32_child_session_provider()
                 yield session.connection
 
         self.exercise_desktop(child_provider, child=True)

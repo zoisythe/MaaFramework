@@ -9,6 +9,7 @@ extern "C"
 {
 #endif
     /** Opens the current user's RDP child desktop and starts the bundled Provider.
+     * The RDP apartment and MaaToolkit.dll stay loaded until process exit.
      * Call from a worker thread. Success writes the Provider's connection string.
      * On failure (including unsupported platforms), clears connection and returns NULL.
      */

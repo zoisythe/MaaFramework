@@ -463,28 +463,9 @@ bool ChildDesktop::verify_session() const
     return true;
 }
 
-bool ChildDesktop::connect(const std::filesystem::path& provider, HANDLE stop)
+bool ChildDesktop::connect(const std::filesystem::path& provider, DWORD parent, HANDLE stop)
 {
-    // Named-object lifetime, rather than mutex ownership, also covers two calls from the same thread.
-    reservation_.reset(CreateMutexW(nullptr, FALSE, L"Global\\MaaFramework.Win32ChildSession"));
-    const auto reservation_error = GetLastError();
-    if (!check_win32(reservation_ != nullptr, "Reserve child session")) {
-        return false;
-    }
-    if (reservation_error == ERROR_ALREADY_EXISTS) {
-        LogError << "Another Toolkit client owns the child session";
-        return false;
-    }
-
-    DWORD parent = no_session;
-    if (!check_win32(ProcessIdToSessionId(GetCurrentProcessId(), &parent), "Parent session ID")) {
-        return false;
-    }
     LogInfo << "Opening RDP child desktop" << VAR(parent);
-    if (parent == 0) {
-        LogError << "RDP child desktops require an interactive Windows session";
-        return false;
-    }
     user_sid_ = current_account();
     if (user_sid_.empty() || user_sid_for_session(parent) != user_sid_) {
         LogError << "The caller must be signed in as the desktop owner";
@@ -506,7 +487,11 @@ bool ChildDesktop::connect(const std::filesystem::path& provider, HANDLE stop)
         return false;
     }
 
-    return create_client() && wait_for_logon(stop, parent, *previous, *previous_logon);
+    if (!client_ && !create_client()) {
+        destroy_client();
+        return false;
+    }
+    return wait_for_logon(stop, parent, *previous, *previous_logon);
 }
 
 bool ChildDesktop::create_client()
@@ -524,7 +509,7 @@ bool ChildDesktop::create_client()
         LogError << "Windows ActiveX hosting unavailable";
         return false;
     }
-    // Keep the apartment and its hidden host alive until the API handle is destroyed.
+    // Minimizing the hidden RDP surface can suspend in-session desktop capture.
     window_ = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         L"AtlAxWin",
@@ -691,7 +676,7 @@ void ChildDesktop::disconnect()
     }
     // Disconnect this specific client, never a numeric WTS ID which may have been reused.
     const auto state = connection_state();
-    if (!state || (*state != 0 && !invoke(client_.Get(), L"Disconnect", DISPATCH_METHOD))) {
+    if (!state || (*state == 0 && !session_id_) || (*state != 0 && !invoke(client_.Get(), L"Disconnect", DISPATCH_METHOD))) {
         return;
     }
     // Disconnect is asynchronous even when startup failed before recording a session ID.
@@ -712,15 +697,35 @@ void ChildDesktop::disconnect()
     }
 }
 
+void ChildDesktop::reset()
+{
+    if (client_) {
+        disconnect();
+        if (connection_state() != 0) {
+            LogWarn << "Discarding an RDP control that did not disconnect";
+            destroy_client();
+        }
+    }
+    session_id_ = 0;
+    logon_time_ = 0;
+    user_sid_.clear();
+}
+
 ChildDesktop::~ChildDesktop()
 {
-    disconnect();
+    destroy_client();
+}
+
+void ChildDesktop::destroy_client()
+{
     client_.Reset();
     if (window_) {
         DestroyWindow(window_);
+        window_ = nullptr;
     }
     if (atl_) {
         FreeLibrary(atl_);
+        atl_ = nullptr;
     }
 }
 } // namespace maa::toolkit::child_session

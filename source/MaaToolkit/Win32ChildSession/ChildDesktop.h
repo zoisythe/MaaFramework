@@ -10,7 +10,8 @@ class ChildDesktop
 {
 public:
     ~ChildDesktop();
-    bool connect(const std::filesystem::path& provider, HANDLE stop);
+    bool connect(const std::filesystem::path& provider, DWORD parent, HANDLE stop);
+    void reset();
     bool connected() const;
     bool verify_session() const;
 
@@ -25,8 +26,8 @@ private:
     bool wait_for_logon(HANDLE stop, DWORD parent, DWORD previous, LONGLONG previous_logon);
     HRESULT verify_logon(DWORD parent, DWORD previous, LONGLONG previous_logon, const FILETIME& started);
     void disconnect();
+    void destroy_client();
     std::optional<short> connection_state() const;
-    Handle reservation_;
     HMODULE atl_ = nullptr;
     HWND window_ = nullptr;
     ComPtr<IDispatch> client_;

@@ -6,58 +6,167 @@
 
 #ifdef MAA_WITH_WIN32_CHILD_SESSION
 
-#include <future>
+#include <atomic>
+#include <mutex>
 #include <thread>
 
+#include "MaaUtils/ScopeLeave.hpp"
 #include "Win32ChildSession/ProviderLaunch.h"
 
 namespace cs = maa::toolkit::child_session;
 
 struct MaaToolkitWin32ChildSession
 {
+    std::filesystem::path provider;
+    DWORD parent = cs::no_session;
+    cs::Handle reservation;
     cs::Handle stop { CreateEventW(nullptr, TRUE, FALSE, nullptr) };
-    std::thread apartment;
+    cs::Handle ready { CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+    cs::Handle finished { CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+    HANDLE worker = nullptr;
+    std::string descriptor;
+
+    MaaToolkitWin32ChildSession(std::filesystem::path provider_path, DWORD parent_session, cs::Handle session_reservation)
+        : provider(std::move(provider_path))
+        , parent(parent_session)
+        , reservation(std::move(session_reservation))
+    {
+    }
 
     ~MaaToolkitWin32ChildSession()
     {
-        if (!apartment.joinable()) {
-            return;
+        if (worker) {
+            SetEvent(stop.get());
+            HANDLE handles[] = { finished.get(), worker };
+            WaitForMultipleObjects(2, handles, FALSE, INFINITE);
         }
-        SetEvent(stop.get());
-        apartment.join();
     }
 
-    void run(std::promise<std::string> ready)
+    void run(cs::ChildDesktop& desktop)
     {
-        if (!cs::check_hr(OleInitialize(nullptr), "Initialize RDP apartment")) {
-            ready.set_value({ });
+        cs::ProviderLaunch launcher;
+        if (!desktop.connect(provider, parent, stop.get())) {
             return;
         }
-        OnScopeLeave([] { OleUninitialize(); });
-
-        cs::ChildDesktop desktop;
-        cs::ProviderLaunch provider;
-        std::string descriptor;
-        try {
-            const auto executable = cs::provider_path();
-            if (!executable.empty() && desktop.connect(executable, stop.get())) {
-                descriptor = provider.start(executable, desktop, stop.get());
-            }
-        }
-        catch (const std::exception& ex) {
-            LogError << "Failed to start child-session Provider" << ex.what();
-        }
-        const bool started = !descriptor.empty();
-        ready.set_value(std::move(descriptor));
-        if (!started) {
+        descriptor = launcher.start(provider, desktop, stop.get());
+        if (descriptor.empty()) {
             return;
         }
-        // The control needs an active STA message pump for the lifetime of its connection.
+        SetEvent(ready.get());
         while (cs::pump(stop.get(), 500) && desktop.connected()) {
         }
     }
 };
 
+namespace
+{
+cs::Handle reserve_child_session()
+{
+    // Named-object lifetime, rather than mutex ownership, also covers two calls from the same thread.
+    cs::Handle reservation(CreateMutexW(nullptr, FALSE, L"Global\\MaaFramework.Win32ChildSession"));
+    const auto error = GetLastError();
+    if (!cs::check_win32(reservation != nullptr, "Reserve child session")) {
+        return { };
+    }
+    if (error == ERROR_ALREADY_EXISTS) {
+        LogError << "Another Toolkit client owns the child session";
+        return { };
+    }
+    return reservation;
+}
+
+// Recreating the RDP control leaves internal threads behind. Keep one control on its
+// original STA, including while idle. Only one child desktop can be active at a time.
+class RdpApartment
+{
+public:
+    bool alive() { return thread_.joinable() && WaitForSingleObject(thread_.native_handle(), 0) == WAIT_TIMEOUT; }
+
+    bool start(MaaToolkitWin32ChildSession& session)
+    {
+        if (!wake_ || !session.stop || !session.ready || !session.finished) {
+            return false;
+        }
+        MaaToolkitWin32ChildSession* idle = nullptr;
+        if (!request_.compare_exchange_strong(idle, &session)) {
+            LogError << "Another Toolkit client owns the child session";
+            return false;
+        }
+        if (!SetEvent(wake_.get())) {
+            request_ = nullptr;
+            return false;
+        }
+        session.worker = thread_.native_handle();
+        HANDLE handles[] = { session.ready.get(), session.finished.get(), session.worker };
+        const auto result = WaitForMultipleObjects(3, handles, FALSE, INFINITE);
+        if (result == WAIT_OBJECT_0 + 2) {
+            request_ = nullptr;
+            LogError << "RDP apartment exited before startup completed";
+        }
+        return result == WAIT_OBJECT_0;
+    }
+
+private:
+    void run()
+    {
+        if (!wake_ || !cs::check_hr(OleInitialize(nullptr), "Initialize RDP apartment")) {
+            return;
+        }
+        OnScopeLeave([] { OleUninitialize(); });
+        cs::ChildDesktop desktop;
+        for (;;) {
+            while (cs::pump(wake_.get(), INFINITE)) {
+            }
+            if (WaitForSingleObject(wake_.get(), 0) != WAIT_OBJECT_0) {
+                return;
+            }
+            ResetEvent(wake_.get());
+            auto* session = request_.load();
+            try {
+                session->run(desktop);
+            }
+            catch (const std::exception& ex) {
+                LogError << "Child-session Provider failed" << ex.what();
+            }
+            desktop.reset();
+            request_ = nullptr;
+            session->reservation.reset();
+            SetEvent(session->finished.get());
+        }
+    }
+
+    cs::Handle wake_ { CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+    std::atomic<MaaToolkitWin32ChildSession*> request_ { nullptr };
+    std::thread thread_ { &RdpApartment::run, this };
+};
+
+RdpApartment* acquire_apartment()
+{
+    static std::mutex mutex;
+    static RdpApartment* apartment = nullptr;
+    static bool pinned = false;
+    std::scoped_lock lock(mutex);
+    if (apartment && apartment->alive()) {
+        return apartment;
+    }
+    if (!pinned) {
+        // The STA may outlive every API handle. Never join it under the DLL loader lock.
+        static const wchar_t anchor = 0;
+        HMODULE module = nullptr;
+        if (!cs::check_win32(
+                GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, &anchor, &module),
+                "Pin MaaToolkit for the RDP apartment")) {
+            return nullptr;
+        }
+        pinned = true;
+    }
+    if (apartment) {
+        LogWarn << "Recreating exited RDP apartment";
+    }
+    apartment = new RdpApartment;
+    return apartment;
+}
+} // namespace
 #endif
 
 MaaToolkitWin32ChildSession* MaaToolkitWin32ChildSessionStartProvider(MaaStringBuffer* connection)
@@ -67,27 +176,44 @@ MaaToolkitWin32ChildSession* MaaToolkitWin32ChildSessionStartProvider(MaaStringB
         return nullptr;
     }
 #ifdef MAA_WITH_WIN32_CHILD_SESSION
-    auto session = std::unique_ptr<MaaToolkitWin32ChildSession>(new (std::nothrow) MaaToolkitWin32ChildSession);
-    if (!session || !cs::check_win32(session->stop != nullptr, "Create child-session stop event")) {
-        return nullptr;
-    }
     try {
-        std::promise<std::string> ready;
-        auto result = ready.get_future();
-        session->apartment = std::thread(&MaaToolkitWin32ChildSession::run, session.get(), std::move(ready));
-        const auto descriptor = result.get();
-        if (!descriptor.empty() && MaaStringBufferSetEx(connection, descriptor.data(), descriptor.size())) {
+        const auto path = cs::provider_path();
+        if (path.empty()) {
+            return nullptr;
+        }
+        DWORD parent = cs::no_session;
+        if (!cs::check_win32(ProcessIdToSessionId(GetCurrentProcessId(), &parent), "Parent session ID")) {
+            return nullptr;
+        }
+        if (parent == 0) {
+            LogError << "RDP child desktops require an interactive Windows session";
+            return nullptr;
+        }
+        auto reservation = reserve_child_session();
+        if (!reservation) {
+            return nullptr;
+        }
+        auto session = std::make_unique<MaaToolkitWin32ChildSession>(std::move(path), parent, std::move(reservation));
+        if (!session->stop || !session->ready || !session->finished) {
+            return nullptr;
+        }
+        auto* apartment = acquire_apartment();
+        if (!apartment || !apartment->start(*session)) {
+            return nullptr;
+        }
+        const auto descriptor = std::move(session->descriptor);
+        if (MaaStringBufferSetEx(connection, descriptor.data(), descriptor.size())) {
             return session.release();
         }
     }
     catch (const std::exception& ex) {
-        LogError << "Failed to publish child-session connection" << ex.what();
+        LogError << "Failed to start child-session Provider" << ex.what();
     }
-    return nullptr;
+    MaaStringBufferClear(connection);
 #else
     LogError << "Windows RDP child sessions are unavailable in this build";
-    return nullptr;
 #endif
+    return nullptr;
 }
 
 void MaaToolkitWin32ChildSessionDestroy(MaaToolkitWin32ChildSession* session)

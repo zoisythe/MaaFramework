@@ -16,6 +16,7 @@ public:
 private:
     bool schedule(const std::filesystem::path& provider, const ChildDesktop& desktop, const std::wstring& arguments, bool elevated);
     Handle verify_client(const std::filesystem::path& executable, DWORD expected_session, bool elevated) const;
+    void share_image_mapping(const std::string& id, HANDLE stop, const ChildDesktop& desktop);
     bool remove_task();
     void stop_provider();
 

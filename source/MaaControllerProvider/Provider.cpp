@@ -47,12 +47,18 @@ public:
         }
     }
 
+    bool prepare_images(Launcher& launcher, const std::string& id)
+    {
+        shared_image_ = launcher.take_image(id);
+        return static_cast<bool>(shared_image_);
+    }
+
     bool dispatch(ProviderListener& transport, const MAA_AGENT_NS::ControlRequest& request, json::value& result)
     {
         const auto& op = request.op;
         const auto& args = request.args;
         if (op == "screencap") {
-            return screencap(transport, result);
+            return screencap(transport, request, result);
         }
         if (op == "start_app") {
             const auto intent = args.find<std::string>("intent");
@@ -96,11 +102,15 @@ public:
     }
 
 private:
-    bool screencap(ProviderListener& transport, json::value& result)
+    bool screencap(ProviderListener& transport, const MAA_AGENT_NS::ControlRequest& request, json::value& result)
     {
         cv::Mat image;
         if (!unit_.screencap(image) || image.empty() || image.type() != CV_8UC3) {
             return false;
+        }
+        if (request.args.find<bool>("win32_shm") == true && shared_image_.write(image, request._req_id)) {
+            result = json::object { { "win32_shm", true }, { "rows", image.rows }, { "cols", image.cols } };
+            return true;
         }
         auto uuid = transport.send_image(image);
         if (uuid.empty()) {
@@ -155,16 +165,17 @@ private:
     }
 
     MAA_CTRL_UNIT_NS::Win32ControlUnitAPI& unit_;
+    maa::win32::SharedImage shared_image_;
     std::mutex input_mutex_;
     bool closing_ = false;
     std::bitset<5> contacts_; // Left, right, middle, X1, X2.
     std::bitset<256> keys_;   // Windows virtual-key codes.
 };
 
-void watch_launcher(std::stop_token finished, Desktop& desktop, const std::function<bool()>& stopped)
+void watch_launcher(std::stop_token finished, Desktop& desktop, Launcher& launcher)
 {
     using namespace std::chrono_literals;
-    while (!finished.stop_requested() && !stopped()) {
+    while (!finished.stop_requested() && !launcher.stopped()) {
         std::this_thread::sleep_for(50ms);
     }
     if (finished.stop_requested()) {
@@ -183,6 +194,41 @@ void watch_launcher(std::stop_token finished, Desktop& desktop, const std::funct
 }
 } // namespace
 
+bool Launcher::stopped()
+{
+    if (!attached()) {
+        return false;
+    }
+
+    // Both the watcher and ZeroMQ poll the pipe. Drain the optional handle
+    // even before authentication: unread bytes hide a closed launcher.
+    std::scoped_lock lock(mutex_);
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &available, nullptr)) {
+        return true;
+    }
+    if (!available) {
+        return false;
+    }
+
+    uint64_t value = 0;
+    DWORD bytes = 0;
+    if (mapping_ || available != sizeof(value) || !ReadFile(pipe_, &value, sizeof(value), &bytes, nullptr) || bytes != sizeof(value)
+        || !value || value > UINTPTR_MAX) {
+        return true;
+    }
+    mapping_.reset(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value)));
+    return false;
+}
+
+maa::win32::SharedImage Launcher::take_image(const std::string& id)
+{
+    // Toolkit finishes the optional write before handing out the connection
+    // string. Older launchers send nothing and stay on the wire protocol.
+    std::scoped_lock lock(mutex_);
+    return maa::win32::SharedImage(attached() ? std::move(mapping_) : maa::win32::SharedImage::create(id));
+}
+
 bool can_capture_desktop(MAA_CTRL_UNIT_NS::Win32ControlUnitAPI& unit)
 {
     // A windowless Win32 backend can connect in host-only mode if capture initialization failed.
@@ -195,17 +241,18 @@ bool serve(
     MAA_CTRL_UNIT_NS::Win32ControlUnitAPI& unit,
     const std::string& token,
     const std::string& desktop_uuid,
-    const std::function<bool()>& stopped)
+    Launcher& launcher,
+    const std::string& image_id)
 {
     Desktop desktop(unit);
     std::jthread watcher;
-    if (stopped) {
-        watcher = std::jthread(watch_launcher, std::ref(desktop), std::cref(stopped));
+    if (launcher.attached()) {
+        watcher = std::jthread(watch_launcher, std::ref(desktop), std::ref(launcher));
     }
     std::optional<MAA_AGENT_NS::ControlRequest> first;
     while (transport) {
         first = transport->receive_request();
-        if (stopped && stopped()) {
+        if (launcher.stopped()) {
             return true;
         }
         if (first && first->op == "connect" && first->args.find<int>("version") == 1 && first->args.find<std::string>("token") == token) {
@@ -214,21 +261,25 @@ bool serve(
         transport = ProviderListener::reject_peer(std::move(transport), first);
     }
     if (!transport) {
-        return stopped && stopped();
+        return launcher.stopped();
     }
     transport->accept_peer();
     if ((!unit.connected() && !unit.connect()) || !can_capture_desktop(unit)) {
         transport->reply(*first, false);
         return false;
     }
-    if (!transport->reply(*first, true, json::object { { "uuid", desktop_uuid }, { "features", std::to_string(unit.get_features()) } })) {
+    json::object capabilities { { "uuid", desktop_uuid }, { "features", std::to_string(unit.get_features()) } };
+    if (!image_id.empty() && desktop.prepare_images(launcher, image_id)) {
+        capabilities["win32_shm"] = image_id;
+    }
+    if (!transport->reply(*first, true, std::move(capabilities))) {
         return false;
     }
     while (auto request = transport->receive_request()) {
         json::value result = json::object { };
         const bool ok = desktop.dispatch(*transport, *request, result);
         if (!transport->reply(*request, ok, std::move(result))) {
-            return stopped && stopped();
+            return launcher.stopped();
         }
     }
     return true;

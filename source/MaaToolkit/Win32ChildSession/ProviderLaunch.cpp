@@ -7,7 +7,10 @@
 #include <format>
 #include <sddl.h>
 
+#include <meojson/json.hpp>
+
 #include "MaaUtils/Logger.h"
+#include "Utils/Win32SharedImage.hpp"
 
 namespace maa::toolkit::child_session
 {
@@ -316,7 +319,32 @@ std::string ProviderLaunch::start(const std::filesystem::path& provider, const C
     if (!desktop.verify_session() || !remove_task()) {
         return { };
     }
-    return { descriptor.data(), bytes };
+    std::string connection(descriptor.data(), bytes);
+    auto config = json::parse(connection);
+    if (config) {
+        if (auto image_id = config->find<std::string>("win32_shm")) {
+            share_image_mapping(*image_id, stop, desktop);
+        }
+    }
+    return connection;
+}
+
+void ProviderLaunch::share_image_mapping(const std::string& id, HANDLE stop, const ChildDesktop& desktop)
+{
+    // A session-local mapping avoids requiring SeCreateGlobalPrivilege. Only
+    // the verified pipe client gets a writable handle, never a PID from ZeroMQ.
+    auto mapping = maa::win32::SharedImage::create(id);
+    Handle target(OpenProcess(PROCESS_DUP_HANDLE, FALSE, GetProcessId(process_.get())));
+    PipeOperation write(pipe_.get());
+    HANDLE remote = nullptr;
+    if (!mapping || !target || !write.valid() || WaitForSingleObject(process_.get(), 0) != WAIT_TIMEOUT
+        || !DuplicateHandle(GetCurrentProcess(), mapping.get(), target.get(), &remote, FILE_MAP_WRITE, FALSE, 0)) {
+        return;
+    }
+
+    // The Provider owns the duplicate until exit even if the launcher disconnects.
+    const uint64_t value = reinterpret_cast<uintptr_t>(remote);
+    write.wait(WriteFile(pipe_.get(), &value, sizeof(value), nullptr, write.get()), stop, desktop);
 }
 
 bool ProviderLaunch::remove_task()

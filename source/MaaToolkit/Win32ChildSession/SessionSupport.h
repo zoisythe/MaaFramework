@@ -99,6 +99,21 @@ struct CloseHandleDeleter
 
 using Handle = std::unique_ptr<void, CloseHandleDeleter>;
 
+inline std::optional<bool> process_elevated(HANDLE process)
+{
+    HANDLE raw = nullptr;
+    if (!check_win32(OpenProcessToken(process, TOKEN_QUERY, &raw), "Open process token")) {
+        return std::nullopt;
+    }
+    Handle token(raw);
+    TOKEN_ELEVATION elevation { };
+    DWORD bytes = 0;
+    if (!check_win32(GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &bytes), "Query process elevation")) {
+        return std::nullopt;
+    }
+    return elevation.TokenIsElevated != 0;
+}
+
 struct FreeLocal
 {
     void operator()(void* ptr) const { LocalFree(ptr); }

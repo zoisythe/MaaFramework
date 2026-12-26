@@ -61,25 +61,116 @@ constexpr wchar_t registry_key[] = L"Software\\MaaFramework\\Win32ChildSession";
 constexpr long desktop_width = 1920;
 constexpr long desktop_height = 1080;
 
-thread_local HWND logon_host = nullptr;
+constexpr UINT position_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 
-void CALLBACK on_logon_window_shown(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD)
+struct LogonMonitor
 {
-    if (object != OBJID_WINDOW || child != CHILDID_SELF || !logon_host || GetWindow(window, GW_OWNER) != logon_host) {
-        return;
+    HWND host;
+    bool elevated;
+    HWND prompt = nullptr;
+    HWND warned = nullptr;
+    bool logged = false;
+};
+
+thread_local LogonMonitor* monitor = nullptr;
+
+bool is_credential_broker(HWND window)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid) {
+        return false;
+    }
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!process) {
+        return false;
+    }
+    wchar_t path[MAX_PATH], system[MAX_PATH];
+    DWORD length = ARRAYSIZE(path);
+    const auto size = GetSystemDirectoryW(system, ARRAYSIZE(system));
+    return size && size < ARRAYSIZE(system) && QueryFullProcessImageNameW(process.get(), 0, path, &length)
+           && _wcsnicmp(system, path, size) == 0 && length > size && _wcsicmp(path + size, L"\\CredentialUIBroker.exe") == 0;
+}
+
+BOOL CALLBACK find_unowned_logon_prompt(HWND window, LPARAM param)
+{
+    if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER)) {
+        return TRUE;
+    }
+    wchar_t name[32];
+    if (!GetClassNameW(window, name, ARRAYSIZE(name)) || wcscmp(name, L"Credential Dialog Xaml Host") != 0
+        || !is_credential_broker(window)) {
+        return TRUE;
+    }
+    auto* match = reinterpret_cast<HWND*>(param);
+    if (*match) {
+        *match = nullptr;
+        return FALSE;
+    }
+    *match = window;
+    return TRUE;
+}
+
+HWND unowned_logon_prompt()
+{
+    // Elevated RDP clients can get a broker dialog without a GW_OWNER link.
+    HWND match = nullptr;
+    EnumWindows(find_unowned_logon_prompt, reinterpret_cast<LPARAM>(&match));
+    return match;
+}
+
+BOOL CALLBACK raise_logon_prompt(HWND proxy, LPARAM)
+{
+    if (GetWindow(proxy, GW_OWNER) != monitor->host || !IsWindowVisible(proxy)) {
+        return TRUE;
     }
 
-    // The credential dialog inherits the z-order of this zero-sized proxy. Keep the RDP canvas hidden.
     wchar_t name[32];
     RECT rect;
-    if (!GetClassNameW(window, name, ARRAYSIZE(name)) || wcscmp(name, L"Static") != 0 || !GetWindowRect(window, &rect)
+    if (!GetClassNameW(proxy, name, ARRAYSIZE(name)) || wcscmp(name, L"Static") != 0 || !GetWindowRect(proxy, &rect)
         || rect.left != rect.right || rect.top != rect.bottom) {
-        return;
+        return TRUE;
     }
-    LogInfo << "Check Windows Security for an RDP sign-in prompt";
-    if (!SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
-        const auto error = GetLastError();
-        LogWarn << "Could not raise the RDP sign-in prompt" << VAR(error);
+
+    auto prompt = GetWindow(proxy, GW_ENABLEDPOPUP);
+    const bool owned = prompt && prompt != proxy && GetWindow(prompt, GW_OWNER) == proxy;
+    if (!owned) {
+        // A normal sign-in dialog can appear before Windows attaches it to the proxy.
+        prompt = monitor->elevated ? unowned_logon_prompt() : nullptr;
+    }
+    if (prompt && !IsWindowVisible(prompt)) {
+        prompt = nullptr;
+    }
+
+    // Owned dialogs follow the temporary proxy. Leave the persistent RDP host untouched.
+    const HWND target = prompt ? prompt : proxy;
+    const HWND raised = prompt && !owned ? prompt : proxy;
+    if (!(GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        if (!SetWindowPos(raised, HWND_TOPMOST, 0, 0, 0, 0, position_flags) && monitor->warned != raised) {
+            monitor->warned = raised;
+            const auto error = GetLastError();
+            LogWarn << "Could not raise the RDP sign-in prompt" << VAR(error);
+        }
+    }
+    if (!monitor->logged) {
+        monitor->logged = true;
+        LogInfo << "Check Windows Security for an RDP sign-in prompt";
+    }
+    if (!prompt || monitor->prompt == prompt) {
+        return FALSE;
+    }
+    monitor->prompt = prompt;
+    if (GetForegroundWindow() != prompt && !SetForegroundWindow(prompt)) {
+        LogInfo << "Windows declined foreground activation for the sign-in prompt";
+    }
+    return FALSE;
+}
+
+void CALLBACK check_logon_prompt(HWND host, UINT, UINT_PTR, DWORD)
+{
+    // KillTimer does not remove already queued WM_TIMER messages.
+    if (monitor && monitor->host == host) {
+        EnumThreadWindows(GetCurrentThreadId(), raise_logon_prompt, 0);
     }
 }
 
@@ -474,24 +565,18 @@ bool ChildDesktop::wait_for_logon(HANDLE stop, DWORD parent, DWORD previous, LON
     OnScopeLeave([&] { events->Unadvise(cookie); });
 
     // ActiveX can enter a modal loop during sign-in, suspending our connection-state polling.
-    logon_host = window_;
-    const auto hook = SetWinEventHook(
-        EVENT_OBJECT_SHOW,
-        EVENT_OBJECT_SHOW,
-        nullptr,
-        on_logon_window_shown,
-        GetCurrentProcessId(),
-        GetCurrentThreadId(),
-        WINEVENT_OUTOFCONTEXT);
-    if (!hook) {
+    LogonMonitor logon { window_, process_elevated(GetCurrentProcess()).value_or(false) };
+    monitor = &logon;
+    const auto timer = SetTimer(window_, reinterpret_cast<UINT_PTR>(this), 200, check_logon_prompt);
+    if (!timer) {
         const auto error = GetLastError();
         LogWarn << "Could not monitor RDP sign-in prompts" << VAR(error);
     }
     OnScopeLeave([&] {
-        if (hook) {
-            UnhookWinEvent(hook);
+        monitor = nullptr;
+        if (timer) {
+            KillTimer(window_, timer);
         }
-        logon_host = nullptr;
     });
 
     LogInfo << "Connecting to RDP child desktop";

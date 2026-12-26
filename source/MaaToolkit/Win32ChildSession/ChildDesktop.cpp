@@ -289,6 +289,12 @@ bool ChildDesktop::configure_client(IUnknown* control)
         LogError << "RDP control did not enable child-session mode";
         return false;
     }
+    // Only the Provider captures the desktop. Avoid keeping a GPU decoder alive for the hidden client.
+    Variant disabled(false);
+    extended->put_Property(Variant(L"EnableHardwareMode").bstrVal, &disabled);
+    extended->put_Property(Variant(L"RequestUseNewOutputPresenter").bstrVal, &disabled);
+    extended->put_Property(Variant(L"DisableH264HardwareDecode").bstrVal, &enabled);
+
     // Seize moves the child cursor. The hidden RDP client must not mirror that move onto the parent desktop.
     if (!check_hr(
             extended->put_Property(Variant(L"IgnoreServerGeneratedMouseMoves").bstrVal, &enabled),

@@ -28,26 +28,13 @@ std::optional<cv::Mat> DesktopDupScreencap::screencap()
         return std::nullopt;
     }
 
-    // 如果输出刚初始化，前几张图片可能是空的，跳过
-    if (output_just_initialized_) {
-        for (int i = 0; i < 3; ++i) {
-            auto opt = screencap_impl();
-            if (opt) {
-                const auto& br = *(opt->end<cv::Vec4b>() - 1);
-                if (br[3] == 255) { // only check alpha
-                    output_just_initialized_ = false;
-                    break;
-                }
-            }
-            LogWarn << "blank image, continue";
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto image = screencap_impl();
+        if (image || !output_just_initialized_ || !dxgi_dup_) {
+            return image;
         }
     }
-
-    auto img = screencap_impl();
-    if (!img) {
-        return std::nullopt;
-    }
-    return bgra_to_bgr(*img);
+    return std::nullopt;
 }
 
 bool DesktopDupScreencap::init()
@@ -328,7 +315,11 @@ std::optional<cv::Mat> DesktopDupScreencap::screencap_impl()
 
     DXGI_OUTDUPL_FRAME_INFO frame_info { 0 };
     IDXGIResource* desktop_resource = nullptr;
-    ret = dxgi_dup_->AcquireNextFrame(2000, &frame_info, &desktop_resource);
+    // On an unchanged desktop DXGI has no new frame. The staging texture still holds the last complete image.
+    ret = dxgi_dup_->AcquireNextFrame(output_just_initialized_ ? 500 : 0, &frame_info, &desktop_resource);
+    if (ret == DXGI_ERROR_WAIT_TIMEOUT && !output_just_initialized_ && readable_texture_) {
+        return read_texture();
+    }
     if (ret == DXGI_ERROR_ACCESS_LOST) {
         LogWarn << "Desktop duplication access lost, reinitializing";
         if (dxgi_dup_) {
@@ -375,8 +366,13 @@ std::optional<cv::Mat> DesktopDupScreencap::screencap_impl()
 
     d3d_context_->CopyResource(readable_texture_, raw_texture);
 
+    return read_texture();
+}
+
+std::optional<cv::Mat> DesktopDupScreencap::read_texture()
+{
     D3D11_MAPPED_SUBRESOURCE mapped { 0 };
-    ret = d3d_context_->Map(readable_texture_, 0, D3D11_MAP_READ, 0, &mapped);
+    const HRESULT ret = d3d_context_->Map(readable_texture_, 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(ret)) {
         LogError << "Map failed" << VAR(ret);
         return std::nullopt;
@@ -384,7 +380,12 @@ std::optional<cv::Mat> DesktopDupScreencap::screencap_impl()
     OnScopeLeave([&]() { d3d_context_->Unmap(readable_texture_, 0); });
 
     cv::Mat mat(texture_desc_.Height, texture_desc_.Width, CV_8UC4, mapped.pData, mapped.RowPitch);
-    return mat;
+    if (output_just_initialized_ && mat.at<cv::Vec4b>(mat.rows - 1, mat.cols - 1)[3] != 255) {
+        return std::nullopt;
+    }
+    output_just_initialized_ = false;
+    // The mapped pixels are valid only until Unmap.
+    return bgra_to_bgr(mat);
 }
 
 MAA_CTRL_UNIT_NS_END

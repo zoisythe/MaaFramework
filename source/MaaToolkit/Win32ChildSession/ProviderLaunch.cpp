@@ -123,7 +123,7 @@ Handle ProviderLaunch::verify_client(const std::filesystem::path& executable, DW
         LogError << "Provider connected from a different Windows session";
         return { };
     }
-    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid));
     if (!check_win32(process != nullptr, "Open Provider process")) {
         return { };
     }
@@ -300,7 +300,6 @@ std::string ProviderLaunch::start(const std::filesystem::path& provider, const C
     if (!desktop.verify_session() || !remove_task()) {
         return { };
     }
-    ready_ = true;
     return { descriptor.data(), bytes };
 }
 
@@ -316,18 +315,36 @@ bool ProviderLaunch::remove_task()
     return true;
 }
 
-ProviderLaunch::~ProviderLaunch()
+void ProviderLaunch::stop_provider()
 {
     pipe_.reset();
-    // Closing the private pipe also works if the Toolkit process exits unexpectedly.
-    if (running_ && !ready_) {
-        running_->Stop();
-    }
-    // Keep the RDP apartment alive until the verified Provider has released its held inputs.
-    if (ready_) {
-        while (pump(process_.get(), 100)) {
+    if (!process_) {
+        if (running_) {
+            (void)check_hr(running_->Stop(), "Stop unverified Provider task");
         }
+        return;
     }
+
+    // Allow the Provider's pipe watcher to release inputs and finish its five-second shutdown.
+    const auto deadline = GetTickCount64() + 6000;
+    while (GetTickCount64() < deadline && pump(process_.get(), 100)) {
+    }
+    // WM_QUIT can end the STA pump before the process exits.
+    const auto now = GetTickCount64();
+    const auto remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+    if (WaitForSingleObject(process_.get(), remaining) != WAIT_TIMEOUT) {
+        return;
+    }
+    LogWarn << "Stopping unresponsive child-session Provider";
+    if (check_win32(TerminateProcess(process_.get(), ERROR_TIMEOUT), "Terminate Provider")
+        && WaitForSingleObject(process_.get(), 2000) != WAIT_OBJECT_0) {
+        LogWarn << "Provider did not exit after stop";
+    }
+}
+
+ProviderLaunch::~ProviderLaunch()
+{
+    stop_provider();
     remove_task();
 }
 } // namespace maa::toolkit::child_session
